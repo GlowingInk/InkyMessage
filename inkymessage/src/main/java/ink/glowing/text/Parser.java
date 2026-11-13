@@ -116,20 +116,30 @@ final class Parser { // TODO Should probably be refactored as a token-based pars
                     }
 
                     case '(' -> { // Modifier &(...)
-                        appendSegment(builder, from, globalIndex, state);
                         int initIndex = globalIndex;
-                        var modifiers = prepareModifiers(context); // Also adjusts globalIndex to last modifier
+                        var modifiers = prepareModifiers(context); // Also adjusts globalIndex to the char after last modifier
+                        if (globalIndex >= textLength) {
+                            globalIndex = initIndex;
+                            continue;
+                        }
                         if (textArr[globalIndex] == '[') { // Modifier+Segment &(...)[...]
+                            appendSegment(builder, from, initIndex, state);
                             builder.append(modifiers.apply(parseRecursive(globalIndex + 1, SEGMENT_END, state).asComponent()));
                             from = globalIndex--;
                             continue;
-                        } if (textArr[globalIndex] == '{') { // Modifier+Placeholder &(...){...}
+                        }
+                        if (textArr[globalIndex] == '{') { // Modifier+Placeholder &(...){...}
+                            globalIndex--; // parsePlaceholder expects the index of the char before '{'
                             var placeholderData = parsePlaceholder(context);
                             if (placeholderData != null) {
+                                appendSegment(builder, from, initIndex, state);
                                 var placeholder = placeholderData.placeholder;
-                                builder.append(prepareModifiers(
+                                var postModifiers = prepareModifiers(
                                         composeModifierFinders(context, placeholder::findLocalModifier)
-                                ).apply(placeholder.retrieve(placeholderData.params, context)).applyFallbackStyle(state.lastStyle));
+                                );
+                                builder.append(modifiers.apply(
+                                        postModifiers.apply(placeholder.retrieve(placeholderData.params, context))
+                                ).applyFallbackStyle(state.lastStyle));
                                 from = globalIndex--;
                                 continue;
                             }
@@ -274,9 +284,9 @@ final class Parser { // TODO Should probably be refactored as a token-based pars
 
     private static final CharPredicate ARG_CHECKPOINT = CharPredicate.anyOf(" )");
     private @Nullable Arguments prepareArguments(int from, Modifier modifier) {
-        if (globalIndex >= textLength) return Arguments.empty();
+        if (globalIndex >= textLength || textArr[globalIndex] == ')') return Arguments.empty();
         String param;
-        if (textArr[globalIndex] != ')' && textArr[globalIndex] == ':') {
+        if (textArr[globalIndex] == ':') {
             param = plainText(from, ARG_CHECKPOINT);
             globalIndex = from + param.length();
             if (textArr[globalIndex] == ')') {

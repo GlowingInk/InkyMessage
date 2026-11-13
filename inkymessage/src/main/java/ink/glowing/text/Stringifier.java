@@ -113,7 +113,10 @@ final class Stringifier { private Stringifier() { }
 
             case ObjectComponent object -> {
                 switch (object.contents()) {
-                    case PlayerHeadObjectContents head -> builder.append("&{head:").append(head.id()).append("}");
+                    case PlayerHeadObjectContents head -> builder
+                            .append("&{head:")
+                            .append(head.id() != null ? head.id() : head.name())
+                            .append("}");
                     case SpriteObjectContents sprite -> builder
                             .append("&{sprite:")
                             .append(sprite.atlas()).append(' ').append(sprite.sprite())

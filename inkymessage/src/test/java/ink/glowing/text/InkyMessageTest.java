@@ -7,11 +7,13 @@ import net.kyori.adventure.text.ComponentLike;
 import net.kyori.adventure.text.event.ClickEvent;
 import net.kyori.adventure.text.format.TextColor;
 import net.kyori.adventure.text.minimessage.MiniMessage;
+import net.kyori.adventure.text.object.ObjectContents;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import java.util.Collection;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.random.RandomGenerator;
 
@@ -127,6 +129,18 @@ public class InkyMessageTest {
                 }, {
                         "&{lang:test}(arg:4 four args)",
                         tb(translatable("test").arguments(empty(), empty(), empty(), tb(t("four args"))))
+                }, {
+                        "&[Empty hover](hover)",
+                        tb(tb(t("Empty hover")).hoverEvent(showText(empty())))
+                }, {
+                        "ab &(nope) cd",
+                        t("ab &(nope) cd")
+                }, {
+                        "ab &(color:red){nope} cd",
+                        t("ab &(color:red){nope} cd")
+                }, {
+                        "ab &(color:red)",
+                        t("ab &(color:red)")
                 }
         };
     }
@@ -158,6 +172,12 @@ public class InkyMessageTest {
                 }, {
                         "&(color:red)Skipped",
                         "&(color:red)Skipped"
+                }, {
+                        "&(color:red){keybind:key.jump}",
+                        "&{keybind:key.jump}(color:red)"
+                }, {
+                        "Text &(color:red)",
+                        "Text &(color:red)"
                 }
         };
     }
@@ -328,7 +348,9 @@ public class InkyMessageTest {
                         t("Bold green").color(GREEN).decorate(BOLD),
                         t(" and "),
                         t("red").color(RED)
-                )}
+                )},
+                {object(ObjectContents.playerHead("Notch"))},
+                {object(ObjectContents.playerHead(UUID.fromString("069a79f4-44e9-4726-a5be-fca90e38aaf5")))}
         };
     }
 
@@ -337,6 +359,10 @@ public class InkyMessageTest {
         Component text = textLike.asComponent();
         String ser = inky(text);
         Component deser = inky(ser);
+        assertEquals(
+                deser,
+                text.compact()
+        );
         assertEquals(
                 inky(deser),
                 ser
