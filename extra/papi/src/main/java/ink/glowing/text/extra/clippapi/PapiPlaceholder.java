@@ -139,7 +139,7 @@ public final class PapiPlaceholder {
         /**
          * Creates a function building placeholders for the provided player with current settings.
          * The configured player is ignored.
-         * @return function creating placeholders for players
+         * @return function creating InkyMessage placeholders for players
          */
         @Contract(value = "-> new", pure = true)
         public @NotNull Function<OfflinePlayer, Placeholder> asPlayerFunction() {
