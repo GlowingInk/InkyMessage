@@ -134,8 +134,8 @@ public non-sealed interface Replacer extends Ink, ReplacementMatcher {
 
     /**
      * Spot of the string to replace.
-     * Spots are ordered by their start descending, and then by their end ascending,
-     * so the longest spot is matched first when iterated in descending order.
+     * Spots are ordered by their start ascending, and then by their end descending,
+     * so the longest spot comes first among the ones starting at the same index.
      * @param start starting index (inclusive)
      * @param end ending index (exclusive)
      * @param count zero-based index of the occurrence
@@ -144,12 +144,9 @@ public non-sealed interface Replacer extends Ink, ReplacementMatcher {
     record FoundSpot(int start, int end, int count, @NotNull IntFunction<Component> replacement) implements Comparable<FoundSpot> {
         @Override
         public int compareTo(@NotNull Replacer.FoundSpot o) {
-            if (start == o.start) {
-                return Integer.compare(end, o.end);
-            } else if (start < o.start) {
-                return 1;
-            }
-            return -1;
+            return start != o.start
+                    ? Integer.compare(start, o.start)
+                    : Integer.compare(o.end, end);
         }
     }
 }

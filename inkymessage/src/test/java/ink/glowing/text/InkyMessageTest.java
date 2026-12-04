@@ -2,6 +2,7 @@ package ink.glowing.text;
 
 import ink.glowing.text.modifier.standard.StandardModifiers;
 import ink.glowing.text.placeholder.Placeholder;
+import ink.glowing.text.replace.Replacer;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.ComponentLike;
 import net.kyori.adventure.text.event.ClickEvent;
@@ -24,8 +25,7 @@ import static net.kyori.adventure.text.Component.*;
 import static net.kyori.adventure.text.event.ClickEvent.openUrl;
 import static net.kyori.adventure.text.event.ClickEvent.runCommand;
 import static net.kyori.adventure.text.event.HoverEvent.showText;
-import static net.kyori.adventure.text.format.NamedTextColor.GREEN;
-import static net.kyori.adventure.text.format.NamedTextColor.RED;
+import static net.kyori.adventure.text.format.NamedTextColor.*;
 import static net.kyori.adventure.text.format.TextDecoration.BOLD;
 import static net.kyori.adventure.text.format.TextDecoration.ITALIC;
 import static org.testng.Assert.assertEquals;
@@ -46,32 +46,40 @@ public class InkyMessageTest {
                         "&lBold &cthen just red",
                         tb(t("Bold ").decorate(BOLD), t("then just red").color(RED))
                 }, {
-                        "&a&lFirst bold green &rthen&c red",
-                        tb(t("First bold green ").color(GREEN).decorate(BOLD), t("then"), t(" red").color(RED))
+                        "&a&lFirst bold green &[still &rbold green](click:run cmd) &rthen&c red",
+                        tb(
+                                t("First bold green ").color(GREEN).decorate(BOLD),
+                                tb(t("still "), t("bold green")).color(GREEN).decorate(BOLD).clickEvent(runCommand("cmd")),
+                                t(" "),
+                                t("then"),
+                                t(" red").color(RED)
+                        )
                 }, {
                         "&[Fully clickable\\]](click:run /helloworld)",
                         tb(tb(t("Fully clickable]")).clickEvent(runCommand("/helloworld")))
                 }, {
-                        "&aGreen, &[clickable&c red](click:url https://github.com/GlowingInk), red again",
+                        "&aGreen, &[clickable&c red](click:url https://github.com/GlowingInk), red again, &[red is overridden &bby blue](color:gold) still blue",
                         tb(
                                 t("Green, ").color(GREEN),
                                 tb(
-                                        t("clickable").color(GREEN),
+                                        t("clickable"),
                                         t(" red").color(RED)
-                                ).clickEvent(openUrl("https://github.com/GlowingInk")),
-                                t(", red again").color(RED)
+                                ).color(GREEN).clickEvent(openUrl("https://github.com/GlowingInk")),
+                                t(", red again, ").color(RED),
+                                tb(t("red is overridden "), t("by blue").color(AQUA)).color(GOLD),
+                                t(" still blue").color(AQUA)
                         )
                 }, {
                         "\\&aRegular \\&[text](color:gold), and some&a \\green",
                         tb(t("&aRegular &[text](color:gold), and some"), t(" \\green").color(GREEN))
                 }, {
-                        "&aGoto https://github.com/GlowingInk and https://repo.glowing.ink.", // TODO This should be parsed into much simpler component
+                        "&aGoto https://github.com/GlowingInk and https://repo.glowing.ink/?q=1#top<.", // TODO This should be parsed into much simpler component
                         tb(
                                 t("Goto ").color(GREEN),
                                 t("https://github.com/GlowingInk").clickEvent(openUrl("https://github.com/GlowingInk")).color(GREEN),
                                 t(" and ").color(GREEN),
-                                t("https://repo.glowing.ink").clickEvent(openUrl("https://repo.glowing.ink")).color(GREEN),
-                                t(".").color(GREEN)
+                                t("https://repo.glowing.ink/?q=1#top").clickEvent(openUrl("https://repo.glowing.ink/?q=1#top")).color(GREEN),
+                                t("<.").color(GREEN)
                         )
                 }, {
                         "&[aaa&[bbb&[ccc](decor:bold)bbb](decor:italic)&aaaa](color:red)",
@@ -92,21 +100,21 @@ public class InkyMessageTest {
                         "&cSome &[hover parsing](hover:text &atest!).",
                         tb(
                                 t("Some ").color(RED),
-                                tb(t("hover parsing").color(RED)).hoverEvent(showText(tb(t("test!").color(GREEN)))),
+                                tb(t("hover parsing")).color(RED).hoverEvent(showText(tb(t("test!").color(GREEN)))),
                                 t(".").color(RED)
                         )
                 }, {
-                        "&[Test](fake:modifier lol), &[another one].",
+                        "&[Test](fake:modifier lol), &[another one](color:red.",
                         tb(
                                 tb(t("Test")),
                                 t("(fake:modifier lol), "),
                                 tb(t("another one")),
-                                t(".")
+                                t("(color:red.")
                         )
                 }, {
-                        "&[Test](hover:text Hover)&[ and another](decor:cursive)",
+                        "&[Test](hover:text Hover)(color:red)&[ and another](decor:cursive)",
                         tb(
-                                tb(t("Test")).hoverEvent(tb(t("Hover")).build()),
+                                tb(t("Test")).hoverEvent(tb(t("Hover")).build()).color(RED),
                                 tb(t(" and another")).decorate(ITALIC))
                 }, {
                         "Test &{lang:my.cool.test}(arg &aHello world)(arg Yay...)(fallback Falling back)&{lang:test}",
@@ -139,8 +147,11 @@ public class InkyMessageTest {
                         "ab &(color:red){nope} cd",
                         t("ab &(color:red){nope} cd")
                 }, {
-                        "ab &(color:red)",
-                        t("ab &(color:red)")
+                        "ab &(color:red) &(color: &(hover:text ",
+                        t("ab &(color:red) &(color: &(hover:text ")
+                }, {
+                        "Not a hex &xa1b2c3d4e5f6, but hex at the end&#123456",
+                        t("Not a hex &xa1b2c3d4e5f6, but hex at the end")
                 }
         };
     }
@@ -167,7 +178,7 @@ public class InkyMessageTest {
                         "&(color:red)[This one is red]",
                         "&[This one is red](color:red)"
                 }, {
-                        "&(color:red)(decor:italic)[Well, this is awkward](decor:bold)", // TODO Should be either left or right - not both
+                        "&(color:red)(decor:italic)[Well, this is awkward](decor:bold)",
                         "&[Well, this is awkward](color:red)(decor:bold)(decor:italic)"
                 }, {
                         "&(color:red)Skipped",
@@ -202,12 +213,15 @@ public class InkyMessageTest {
     public Object[][] deserializeWithInksData() {
         return new Object[][] {
                 {
-                        "&{test1} &{test2}",
+                        "&{test1} &{test2} xabcd abd bcd",
                         Set.of(
                                 placeholder("test1", t("Hello")),
-                                placeholder("test2", t("world"))
+                                placeholder("test2", t("world")),
+                                Replacer.replacer("ab", "[short]"),
+                                Replacer.replacer("abc", "[long]"),
+                                Replacer.replacer("bcd", "[mid]")
                         ),
-                        tb(t("Hello"), t(" "), t("world"))
+                        tb(t("Hello"), t(" "), t("world"), t(" x"), t("[long]"), t("d "), t("[short]"), t("d "), t("[mid]"))
                 }, {
                         "&[Test inline](click:run /&{cmd} &{arg})",
                         Set.of(
@@ -216,15 +230,16 @@ public class InkyMessageTest {
                         ),
                         tb(tb(t("Test inline")).clickEvent(ClickEvent.runCommand("/command argument")))
                 }, {
-                        "&{lang:more_values}(args [First] [Second](color:red) [&aThi rd])",
+                        "&{lang:more_values}(args [First] [Second](color:red) [&aThi rd] <Fourth>)(fallback Fallback)",
                         Set.of(
                                 StandardModifiers.langArgsModifier()
                         ),
                         tb(translatable("more_values").arguments(
                                 tb(t("First")),
                                 tb(t("Second")).color(RED),
-                                tb(t("Thi rd").color(GREEN))
-                        ))
+                                tb(t("Thi rd").color(GREEN)),
+                                t("Fourth")
+                        ).fallback("Fallback"))
                 }
         };
     }
@@ -305,35 +320,6 @@ public class InkyMessageTest {
         }
     }
 
-    @DataProvider
-    public Object[][] idealSerializerData() { // TODO
-        return new Object[][] {
-                {
-                        tb(
-                                t("First green").color(GREEN).decorate(BOLD),
-                                t(" then second green").color(GREEN).decorate(BOLD)
-                        ),
-                        "&a&lFirst green then second green"
-                }, {
-                        t("First green").append(t(" then second green")).color(GREEN).decorate(BOLD),
-                        "&a&lFirst green then second green"
-                }, {
-                        tb( // Probably won't happen
-                                t("Outside ").color(GREEN),
-                                t("inside 1 ").color(GREEN).clickEvent(runCommand("/home")),
-                                t(" inside 2").color(RED).clickEvent(runCommand("/home"))
-                        ),
-                        "&aOutside &[inside 1&c inside 2](click:run /home)"
-                }
-        };
-    }
-
-    @Test(dataProvider = "idealSerializerData", enabled = false)
-    public void idealSerializerTest(ComponentLike textLike, String expected) {
-        Component text = textLike.asComponent();
-        serializeTest(text, expected);
-    }
-
     private void debugSerializer(Component comp) {
         System.out.println("Inky: " + inky(comp));
         System.out.println("Mini: " + mini(comp));
@@ -369,18 +355,22 @@ public class InkyMessageTest {
         );
     }
 
-    private static final String SYMBOLS = "&[](){}\\:#x";
+    private static final String[] TOKENS = {
+            "&", "[", "]", "(", ")", "{", "}", "<", ">", "\\", ":", " ", "#", "x", "a",
+            "&[", "&(", "&{", "color:red", "hover:text ", "click:run ", "decor", "lang:test", "args ", "arg ", "see https://a.b"
+    };
 
     @Test(description = "Basically hoping that we'll get no exceptions while parsing a hot stinky mess")
     public void randomTest() {
         RandomGenerator rng = ThreadLocalRandom.current();
-        for (int i = 0; i < 1024; i++) {
+        var inky = inkyMessage().with(StandardModifiers.langArgsModifier());
+        for (int i = 0; i < 4096; i++) {
             StringBuilder builder = new StringBuilder(512);
-            for (int j = 0; j < 512; j++) {
-                builder.append(SYMBOLS.charAt(rng.nextInt(SYMBOLS.length())));
+            for (int j = 0; j < 64; j++) {
+                builder.append(TOKENS[rng.nextInt(TOKENS.length)]);
             }
             try {
-                inky(builder.toString());
+                inky.deserialize(builder.toString());
             } catch (Throwable throwable) {
                 System.out.println(builder);
                 throw throwable;

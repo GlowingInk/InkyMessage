@@ -62,11 +62,10 @@ enum ColorModifier implements Modifier {
             colorGetter = pastel(colorGetter);
         }
         TextComponent.Builder builder = text();
-        applyDeep(builder, text, colorGetter, new float[]{0f}, indexedLength);
+        applyDeep(builder, text.color(null), colorGetter, new float[]{0f}, indexedLength);
         return builder.build();
     }
 
-    // FIXME That's probably not how this should be done..?
     private void applyDeep(
             TextComponent.Builder outerBuilder,
             Component component,

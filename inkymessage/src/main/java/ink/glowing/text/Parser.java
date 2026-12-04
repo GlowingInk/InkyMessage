@@ -5,13 +5,10 @@ import ink.glowing.text.modifier.Modifier.ArgumentValue;
 import ink.glowing.text.modifier.Modifier.Arguments;
 import ink.glowing.text.modifier.ModifierFinder;
 import ink.glowing.text.placeholder.Placeholder;
-import ink.glowing.text.placeholder.PlaceholderFinder;
-import ink.glowing.text.replace.Replacer;
+import ink.glowing.text.replace.Replacer.FoundSpot;
 import ink.glowing.text.symbolic.SymbolicStyle;
-import ink.glowing.text.utils.TextUtils;
 import ink.glowing.text.utils.function.CharPredicate;
 import net.kyori.adventure.text.Component;
-import net.kyori.adventure.text.ComponentLike;
 import net.kyori.adventure.text.TextComponent;
 import net.kyori.adventure.text.format.Style;
 import net.kyori.adventure.text.format.TextColor;
@@ -20,16 +17,15 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
-import java.util.TreeSet;
 import java.util.function.Function;
+import java.util.function.UnaryOperator;
 
 import static ink.glowing.text.InkyMessage.*;
 import static ink.glowing.text.modifier.Modifier.ArgumentValue.argumentValue;
 import static ink.glowing.text.modifier.Modifier.Arguments.arguments;
 import static ink.glowing.text.modifier.ModifierFinder.composeModifierFinders;
-import static ink.glowing.text.utils.TextUtils.indexOf;
-import static java.util.function.Function.identity;
 import static net.kyori.adventure.text.Component.empty;
 import static net.kyori.adventure.text.Component.text;
 
@@ -38,417 +34,435 @@ import static net.kyori.adventure.text.Component.text;
  * Handles placeholders, style modifiers, color codes, and replacement spots.
  */
 @ApiStatus.Internal
-final class Parser { // TODO Should probably be refactored as a token-based parser?
-    private static final CharPredicate SEGMENT_END = CharPredicate.of(']');
-    private static final CharPredicate MODIFIER_END = CharPredicate.of(')');
+final class Parser {
+    private static final int NO_END = -1;
 
-    private final String textStr;
+    private static final byte[] HEX_DIGITS = new byte[128]; static {
+        Arrays.fill(HEX_DIGITS, (byte) -1);
+        String chars = "0123456789abcdef";
+        for (byte value = 0; value < chars.length(); value++) {
+            char ch = chars.charAt(value);
+            HEX_DIGITS[ch] = value;
+            HEX_DIGITS[Character.toUpperCase(ch)] = value;
+        }
+    }
+
+    private static final CharPredicate MODIFIER_LABEL_END = CharPredicate.anyOf(":) ");
+    private static final CharPredicate MODIFIER_PARAM_END = CharPredicate.anyOf(" )");
+    private static final CharPredicate PLACEHOLDER_LABEL_END = CharPredicate.anyOf(":}");
+    private static final CharPredicate PLACEHOLDER_END = CharPredicate.of('}');
+
     private final char[] textArr;
-    
     private final int textLength;
     private final Context context;
-    private final TreeSet<Replacer.FoundSpot> replaceSpots;
+    /**
+     * Sorted by start ascending, then by end descending, so the longest spot comes first.
+     */
+    private final FoundSpot[] spots;
 
-    private int globalIndex;
+    private int cursor;
 
     private Parser(@NotNull String textStr, @NotNull Context context) {
-        this.textStr = textStr;
         this.textArr = textStr.toCharArray();
         this.textLength = textArr.length;
         this.context = context;
-        this.replaceSpots = context.matchReplacements(textStr);
+        this.spots = context.matchReplacements(textStr).toArray(FoundSpot[]::new);
     }
 
-    /**
-     * Parses a text string into a styled component using the provided context.
-     * @param textStr input text to parse
-     * @param context build context containing context and state
-     * @return component representing parsed text structure
-     */
     static @NotNull Component parse(@NotNull String textStr, @NotNull Context context) {
         if (textStr.isEmpty()) return empty();
-        return new Parser(textStr, context)
-                .parseRecursive(0, CharPredicate.FALSE, new LinearState())
-                .asComponent();
+        return new Parser(textStr, context).parseRecursive(0, NO_END, NO_END, new LinearState(null), Style.empty());
     }
 
-    private static class LinearState {
-        Style lastStyle;
+    private static final class LinearState {
+        private final @Nullable LinearState parent;
+        private Style lastStyle = Style.empty();
 
-        LinearState() {
-            this.lastStyle = Style.empty();
+        LinearState(@Nullable LinearState parent) {
+            this.parent = parent;
+        }
+
+        void apply(@NotNull UnaryOperator<Style> change) {
+            for (LinearState state = this; state != null; state = state.parent) {
+                state.lastStyle = change.apply(state.lastStyle);
+            }
         }
     }
 
     /**
      * Recursively parses text segments while handling nested syntax structures.
+     * Leaves the cursor on the stopping character, or at the end of the text if none was found.
      * @param from starting index for parsing
-     * @param untilCh stopping condition
+     * @param endA first unescaped stopping character
+     * @param endB second unescaped stopping character
      * @param state current state
+     * @param rootStyle style of the resulting root
      * @return component built from the parsed segment
      */
-    private @NotNull ComponentLike parseRecursive(int from, CharPredicate untilCh, @NotNull LinearState state) {
-        var builder = text();
-        for (globalIndex = from; globalIndex < textLength; globalIndex++) {
-            char ch = textArr[globalIndex];
-            if (isSpecial(ch)) {
-                if (isEscapedAt(textArr, globalIndex) || globalIndex + 1 >= textLength) continue;
-                char nextCh = textArr[globalIndex + 1];
-                switch (nextCh) {
-                    case '[' -> { // Segment &[...]
-                        appendSegment(builder, from, globalIndex, state);
-                        builder.append(parseRecursive(globalIndex + 2, SEGMENT_END, state));
-                        from = globalIndex--;
+    private @NotNull Component parseRecursive(
+            int from,
+            int endA,
+            int endB,
+            @NotNull LinearState state,
+            @NotNull Style rootStyle
+    ) {
+        var builder = text().style(rootStyle);
+        int plainStart = from;
+        cursor = from;
+        while (cursor < textLength) {
+            int start = cursor;
+            char ch = textArr[start];
+            if (isFormatChar(ch) && start + 1 < textLength && isUnescapedAt(textArr, start)) {
+                switch (textArr[start + 1]) {
+                    case '[' -> {
+                        appendSegment(builder, plainStart, start, state);
+                        builder.append(parseSegment(start + 2, state));
+                        plainStart = cursor;
+                        continue;
                     }
-
-                    case '{' -> { // Placeholder &{...}
-                        int initIndex = globalIndex;
-                        var placeholderData = parsePlaceholder(context);
-                        if (placeholderData == null) {
+                    case '{' -> {
+                        cursor = start + 1;
+                        var placeholder = parsePlaceholder();
+                        if (placeholder != null) {
+                            appendSegment(builder, plainStart, start, state);
+                            builder.append(placeholderComponent(placeholder, Function.identity()).applyFallbackStyle(state.lastStyle));
+                            plainStart = cursor;
                             continue;
                         }
-                        var placeholder = placeholderData.placeholder;
-                        appendSegment(builder, from, initIndex, state);
-                        builder.append(prepareModifiers(
-                                composeModifierFinders(context, placeholder::findLocalModifier)
-                        ).apply(placeholder.retrieve(placeholderData.params, context)).applyFallbackStyle(state.lastStyle));
-                        from = globalIndex--;
                     }
-
-                    case '(' -> { // Modifier &(...)
-                        int initIndex = globalIndex;
-                        var modifiers = prepareModifiers(context); // Also adjusts globalIndex to the char after last modifier
-                        if (globalIndex >= textLength) {
-                            globalIndex = initIndex;
+                    case '(' -> {
+                        cursor = start + 1;
+                        var modifiers = parseModifiers(context);
+                        if (cursor < textLength && textArr[cursor] == '[') {
+                            appendSegment(builder, plainStart, start, state);
+                            builder.append(modifiers.apply(parseSegment(cursor + 1, state)));
+                            plainStart = cursor;
                             continue;
                         }
-                        if (textArr[globalIndex] == '[') { // Modifier+Segment &(...)[...]
-                            appendSegment(builder, from, initIndex, state);
-                            builder.append(modifiers.apply(parseRecursive(globalIndex + 1, SEGMENT_END, state).asComponent()));
-                            from = globalIndex--;
-                            continue;
-                        }
-                        if (textArr[globalIndex] == '{') { // Modifier+Placeholder &(...){...}
-                            globalIndex--; // parsePlaceholder expects the index of the char before '{'
-                            var placeholderData = parsePlaceholder(context);
-                            if (placeholderData != null) {
-                                appendSegment(builder, from, initIndex, state);
-                                var placeholder = placeholderData.placeholder;
-                                var postModifiers = prepareModifiers(
-                                        composeModifierFinders(context, placeholder::findLocalModifier)
-                                );
-                                builder.append(modifiers.apply(
-                                        postModifiers.apply(placeholder.retrieve(placeholderData.params, context))
-                                ).applyFallbackStyle(state.lastStyle));
-                                from = globalIndex--;
+                        if (cursor < textLength && textArr[cursor] == '{') {
+                            var placeholder = parsePlaceholder();
+                            if (placeholder != null) {
+                                appendSegment(builder, plainStart, start, state);
+                                builder.append(placeholderComponent(placeholder, modifiers).applyFallbackStyle(state.lastStyle));
+                                plainStart = cursor;
                                 continue;
                             }
                         }
-                        globalIndex = initIndex;
                     }
+                    default -> { }
                 }
-            } else if (untilCh.test(ch) && isUnescapedAt(textArr, globalIndex)) {
-                appendSegment(builder, from, globalIndex, state);
-                return prepareModifiers(context).apply(builder.build()); // TODO Check if parsing modifiers
+            } else if ((ch == endA || ch == endB) && isUnescapedAt(textArr, start)) {
+                appendSegment(builder, plainStart, start, state);
+                return builder.build();
             }
+            cursor = start + 1;
         }
-        // In case we didn't find the 'untilCh' char
-        appendSegment(builder, from, textLength, state);
-        return builder;
+        appendSegment(builder, plainStart, textLength, state);
+        return builder.build();
+    }
+
+    /**
+     * Parses segment content after {@code &[} and the modifiers following its closing bracket.
+     * The segment root takes the style it was opened with, so modifiers override it.
+     * @param from index of the first char of the segment content
+     * @param state state of the enclosing text
+     * @return parsed segment with modifiers applied
+     */
+    private @NotNull Component parseSegment(int from, @NotNull LinearState state) {
+        Component content = parseRecursive(from, ']', NO_END, new LinearState(state), state.lastStyle);
+        if (cursor >= textLength) return content;
+        cursor++;
+        return parseModifiers(context).apply(content);
+    }
+
+    private @NotNull Component placeholderComponent(
+            @NotNull PlaceholderData data,
+            @NotNull Function<Component, Component> outerModifiers
+    ) {
+        var localModifiers = parseModifiers(composeModifierFinders(context, data.placeholder()::findLocalModifier));
+        Component retrieved = data.placeholder().retrieve(data.params(), context);
+        return outerModifiers.apply(localModifiers.apply(retrieved));
     }
 
     /**
      * Processes a text segment between specified indices, applying symbolic styles and replacements.
+     * @param builder target component builder
      * @param from start index (inclusive)
      * @param until end index (exclusive)
-     * @param state current build state
+     * @param state current state
      */
     private void appendSegment(@NotNull TextComponent.Builder builder, int from, int until, @NotNull LinearState state) {
         if (from == until) return;
         int lastAppend = from;
+        int spotIndex = firstSpotAt(from);
         for (int index = from; index < until; index++) {
-            var spot = matchSpot(index, until);
-            if (spot != null) {
-                appendPrevious(builder, lastAppend, index, state);
-                var replacement = spot.replacement().apply(spot.count());
-                builder.append(replacement.applyFallbackStyle(state.lastStyle));
-                lastAppend = spot.end();
-                index = lastAppend - 1;
-                continue;
+            while (spotIndex < spots.length && spots[spotIndex].start() < index) spotIndex++;
+            if (spotIndex < spots.length && spots[spotIndex].start() == index) {
+                int fitting = fittingSpot(spotIndex, until);
+                if (fitting != -1) {
+                    var spot = spots[fitting];
+                    appendPlain(builder, lastAppend, index, state);
+                    builder.append(spot.replacement().apply(spot.count()).applyFallbackStyle(state.lastStyle));
+                    lastAppend = spot.end();
+                    index = lastAppend - 1;
+                    spotIndex = fitting + 1;
+                    continue;
+                }
             }
-            char ch = textArr[index];
-            if (!isSpecial(ch) || index + 1 == until || isEscapedAt(textArr, index)) continue;
+            if (!isFormatChar(textArr[index]) || index + 1 == until || isEscapedAt(textArr, index)) continue;
             char styleCh = textArr[index + 1];
-            switch (styleCh) {
-                case '#', 'x' -> {
-                    boolean quirky = styleCh == 'x';
-                    int end = index + (quirky ? 14 : 8);
-                    if (end >= until) continue;
-                    TextColor color = quirky
-                            ? parseQuirkyColor(TextUtils.subarray(textArr, index + 1, end))
-                            : TextColor.fromCSSHexString(textStr.substring(index + 1, end));
-                    if (color == null) continue;
-                    appendPrevious(builder, lastAppend, index, state);
-                    state.lastStyle = state.lastStyle.color(color);
-                    index = (lastAppend = end) - 1;
+            if (styleCh == '#' || styleCh == 'x') {
+                boolean quirky = styleCh == 'x';
+                int end = index + (quirky ? 14 : 8);
+                if (end > until) continue;
+                TextColor color = quirky ? parseQuirkyHexColor(index) : parseHexColor(index + 2, 1);
+                if (color == null) continue;
+                appendPlain(builder, lastAppend, index, state);
+                state.apply(style -> style.color(color));
+                lastAppend = end;
+                index = end - 1;
+            } else {
+                SymbolicStyle symbolic = context.findSymbolicStyle(styleCh);
+                if (symbolic == null) continue;
+                appendPlain(builder, lastAppend, index, state);
+                state.apply(symbolic::merge);
+                lastAppend = index + 2;
+                index++;
+            }
+        }
+        appendPlain(builder, lastAppend, until, state);
+    }
+
+    private void appendPlain(@NotNull TextComponent.Builder builder, int from, int until, @NotNull LinearState state) {
+        if (from >= until) return;
+        builder.append(text(unescape(textArr, from, until), state.lastStyle));
+    }
+
+    /**
+     * Finds the first replacement spot starting at or after the index.
+     * @param index text index
+     * @return index of the spot, or the spots count if there's none
+     */
+    private int firstSpotAt(int index) {
+        int low = 0;
+        int high = spots.length;
+        while (low < high) {
+            int mid = (low + high) >>> 1;
+            if (spots[mid].start() < index) {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        return low;
+    }
+
+    /**
+     * Finds the longest spot with the same start as the provided one that ends within the limit.
+     * @param spotIndex index of the first spot with the start
+     * @param until maximum allowed end index for replacement
+     * @return index of the matching spot, or {@code -1} if none
+     */
+    private int fittingSpot(int spotIndex, int until) {
+        int start = spots[spotIndex].start();
+        for (int i = spotIndex; i < spots.length && spots[i].start() == start; i++) {
+            if (spots[i].end() <= until) return i;
+        }
+        return -1;
+    }
+
+    /**
+     * Parses a {@code &x&R&R&G&G&B&B} color.
+     * @param index index of the first format char
+     * @return parsed color, or {@code null} if the code is invalid
+     */
+    private @Nullable TextColor parseQuirkyHexColor(int index) {
+        for (int separator = index + 2; separator < index + 14; separator += 2) {
+            if (!isFormatChar(textArr[separator])) return null;
+        }
+        return parseHexColor(index + 3, 2);
+    }
+
+    /**
+     * Parses six hex digits into a color.
+     * @param from index of the first digit
+     * @param step distance between digits
+     * @return parsed color, or {@code null} if any digit is invalid
+     */
+    private @Nullable TextColor parseHexColor(int from, int step) {
+        int rgb = 0;
+        for (int i = 0; i < 6; i++) {
+            char ch = textArr[from + i * step];
+            int digit;
+            if (ch >>> 7 != 0 || (digit = HEX_DIGITS[ch]) < 0) return null;
+            rgb = rgb << 4 | digit;
+        }
+        return TextColor.color(rgb);
+    }
+
+    /**
+     * Parses and prepares consecutive {@code (label:param value)} modifiers.
+     * Stops before the first one that fails to parse.
+     * @param modifierFinder source of style modifiers
+     * @return function applying all parsed modifiers
+     */
+    private @NotNull Function<Component, Component> parseModifiers(@NotNull ModifierFinder modifierFinder) {
+        Function<Component, Component> modifiers = Function.identity();
+        while (cursor < textLength && textArr[cursor] == '(') {
+            int start = cursor;
+            Function<Component, Component> modification = parseModifier(modifierFinder);
+            if (modification == null) {
+                cursor = start;
+                break;
+            }
+            modifiers = modifiers.andThen(modification);
+        }
+        return modifiers;
+    }
+
+    /**
+     * Parses and prepares a single modifier starting at its opening parenthesis.
+     * @param modifierFinder source of style modifiers
+     * @return function applying the modifier, or {@code null} if it fails to parse
+     */
+    private @Nullable Function<Component, Component> parseModifier(@NotNull ModifierFinder modifierFinder) {
+        int labelStart = ++cursor;
+        if (!seek(MODIFIER_LABEL_END)) return null;
+        Modifier modifier = modifierFinder.findModifier(unescape(textArr, labelStart, cursor));
+        if (modifier == null) return null;
+        Arguments arguments = parseArguments(modifier);
+        if (arguments == null) return null;
+        cursor++;
+        return modifier.prepareModification(arguments, context);
+    }
+
+    /**
+     * Parses modifier arguments, starting at the char that ended the label and leaving the cursor on the closing {@code )}.
+     * @param modifier modifier to parse the arguments for
+     * @return parsed arguments, or {@code null} if they fail to parse
+     */
+    private @Nullable Arguments parseArguments(@NotNull Modifier modifier) {
+        if (textArr[cursor] == ')') return Arguments.empty();
+        String param = "";
+        if (textArr[cursor] == ':') {
+            int paramStart = ++cursor;
+            if (!seek(MODIFIER_PARAM_END)) return null;
+            param = unescape(textArr, paramStart, cursor);
+            if (textArr[cursor] == ')') return arguments(param);
+        }
+        if (++cursor >= textLength) return null;
+        char ch = textArr[cursor];
+        if (ch == '[' || ch == '<') {
+            return parseArgumentList(param, modifier.unknownArgumentType(param) == ArgumentValue.Type.STRING);
+        }
+        Component value = parseRecursive(cursor, ')', NO_END, new LinearState(null), Style.empty());
+        return cursor < textLength ? arguments(param, List.of(argumentValue(value))) : null;
+    }
+
+    /**
+     * Parses space-separated {@code [rich]}, {@code <plain>} and bare values until the closing {@code )}.
+     * @param param modifier parameter
+     * @param unknownAsString whether bare values are plain
+     * @return parsed arguments, or {@code null} if the list isn't closed
+     */
+    private @Nullable Arguments parseArgumentList(@NotNull String param, boolean unknownAsString) {
+        List<ArgumentValue> values = new ArrayList<>();
+        while (cursor < textLength) {
+            switch (textArr[cursor]) {
+                case ')' -> {
+                    return arguments(param, values);
+                }
+                case ' ' -> cursor++;
+                case '[' -> values.add(argumentValue(parseSegment(cursor + 1, new LinearState(null))));
+                case '<' -> {
+                    cursor++;
+                    String value = parsePlainValue('>', NO_END);
+                    if (value == null) return null;
+                    cursor++;
+                    values.add(argumentValue(value));
                 }
                 default -> {
-                    SymbolicStyle symbolic = context.findSymbolicStyle(styleCh);
-                    if (symbolic == null) continue;
-                    appendPrevious(builder, lastAppend, index, state);
-                    state.lastStyle = symbolic.merge(state.lastStyle);
-                    lastAppend = (++index) + 1;
+                    if (unknownAsString) {
+                        String value = parsePlainValue(' ', ')');
+                        if (value == null) return null;
+                        values.add(argumentValue(value));
+                    } else {
+                        values.add(argumentValue(parseRecursive(cursor, ' ', ')', new LinearState(null), Style.empty())));
+                    }
                 }
-            }
-        }
-        if (lastAppend < until) {
-            appendPrevious(builder, lastAppend, until, state);
-        }
-    }
-
-    /**
-     * Helper method that appends unprocessed text between specified indices to the component builder.
-     * @param builder target component builder
-     * @param start start index (inclusive)
-     * @param end end index (exclusive)
-     * @param state current build state
-     */
-    private void appendPrevious(@NotNull TextComponent.Builder builder, int start, int end, @NotNull LinearState state) {
-        if (start == end) return;
-        builder.append(text(unescape(textArr, start, end)).applyFallbackStyle(state.lastStyle));
-    }
-
-    private static @Nullable TextColor parseQuirkyColor(char @NotNull [] color) {
-        return TextColor.fromHexString("#" + color[2] + color[4] + color[6] + color[8] + color[10] + color[12]);
-    }
-
-    /**
-     * Finds the next replacement spot at the current parsing position.
-     * @param index current text index
-     * @param end maximum allowed end index for replacement
-     * @return matching replacement spot or null if none
-     */
-    private @Nullable Replacer.FoundSpot matchSpot(int index, int end) {
-        for (var iterator = replaceSpots.descendingIterator(); iterator.hasNext();) {
-            var spot = iterator.next();
-            if (spot.start() == index) {
-                iterator.remove();
-                if (spot.end() <= end) return spot;
-            } else if (spot.start() < index) {
-                iterator.remove();
-            } else {
-                break;
             }
         }
         return null;
     }
 
-    private @NotNull Function<Component, Component> prepareModifiers(
-            @NotNull ModifierFinder modifierFinder
-    ) {
-        return prepareModifiers(identity(), modifierFinder);
-    }
-
-    private static final CharPredicate MOD_CHECKPOINT = CharPredicate.anyOf(":) ");
     /**
-     * Parses and prepares style modifiers recursively.
-     * @param comp component to modify
-     * @param modifierFinder source of style modifiers
-     * @return modified component with all applicable styles
+     * Extracts plain text until an unescaped {@code endA} or {@code endB} character, leaving the cursor on it.
+     * Placeholders are inserted as plain text.
+     * @param endA first stopping character
+     * @param endB second stopping character, or {@link #NO_END}
+     * @return extracted text, or {@code null} if no stopping character was found
      */
-    private @NotNull Function<Component, Component> prepareModifiers(
-            @NotNull Function<Component, Component> comp,
-            @NotNull ModifierFinder modifierFinder
-    ) {
-        int from = globalIndex + 1;
-        if (from >= textLength || textArr[from] != '(') {
-            globalIndex = from;
-            return comp;
-        }
-        String modifierStr = plainText(from + 1, MOD_CHECKPOINT);
-        Modifier modifier = modifierFinder.findModifier(modifierStr);
-        if (modifier == null) {
-            globalIndex = from;
-            return comp;
-        }
-        from = globalIndex + 1;
-
-        var arguments = prepareArguments(from, modifier);
-        if (arguments == null) {
-            globalIndex = from;
-            return comp;
-        }
-        comp = comp.andThen(modifier.prepareModification(arguments, context));
-        return prepareModifiers(comp, modifierFinder);
-    }
-
-    private static final CharPredicate ARG_CHECKPOINT = CharPredicate.anyOf(" )");
-    private @Nullable Arguments prepareArguments(int from, Modifier modifier) {
-        if (globalIndex >= textLength || textArr[globalIndex] == ')') return Arguments.empty();
-        String param;
-        if (textArr[globalIndex] == ':') {
-            param = plainText(from, ARG_CHECKPOINT);
-            globalIndex = from + param.length();
-            if (textArr[globalIndex] == ')') {
-                return arguments(param);
-            }
-        } else {
-            param = "";
-        }
-        if (textArr[globalIndex] != ' ') {
-            return null;
-        }
-        globalIndex++;
-        char ch = textArr[globalIndex];
-        if (ch == '[' || ch == '<') {
-            List<ArgumentValue> list = new ArrayList<>();
-            collectArguments(list, modifier.unknownArgumentType(param) == ArgumentValue.Type.STRING);
-            return arguments(param, list);
-        } else {
-            var arguments = arguments(
-                    param,
-                    List.of(argumentValue(parseRecursive(
-                            globalIndex,
-                            MODIFIER_END,
-                            new LinearState()
-                    ).asComponent()))
-            );
-            globalIndex--;
-            return arguments;
-        }
-    }
-
-    private static final CharPredicate PLAIN_ARG_CHECKPOINT = CharPredicate.anyOf(">)");
-    private static final CharPredicate UNK_ARG_CHECKPOINT = CharPredicate.anyOf(" )");
-    private void collectArguments(List<ArgumentValue> list, boolean unknownAsString) {
-        if (globalIndex >= textLength) return;
-        char ch = textArr[globalIndex];
-        switch (ch) {
-            case '[' -> list.add(argumentValue(parseRecursive(globalIndex + 1, SEGMENT_END, new LinearState()).asComponent()));
-            case '<' -> list.add(argumentValue(plainModifierValue(globalIndex + 1, PLAIN_ARG_CHECKPOINT)));
-            case ')' -> {
-                return;
-            }
-            default -> list.add(unknownAsString
-                    ? argumentValue(plainModifierValue(globalIndex + 1, UNK_ARG_CHECKPOINT))
-                    : argumentValue(parseRecursive(globalIndex + 1, UNK_ARG_CHECKPOINT, new LinearState()).asComponent())
-            );
-        }
-        globalIndex++;
-        collectArguments(list, unknownAsString);
-    }
-
-    /**
-     * Extracts plain text until encountering any specified delimiter.
-     * Also sets the globalIndex.
-     * @param from start index for extraction
-     * @param until set of stopping characters
-     * @return extracted substring (excludes delimiters)
-     */
-    private @NotNull String plainText(int from, @NotNull CharPredicate until) {
-        globalIndex = from;
-        if (iterateUntil(until)) {
-            return unescape(textArr, from, globalIndex);
-        }
-        return "";
-    }
-
-    /**
-     * Extracts modifier value as plain text until closing parenthesis.
-     * @param from start index for extraction
-     * @return extracted value string
-     */
-    private @NotNull String plainModifierValue(int from, @NotNull CharPredicate until) {
-        if (globalIndex == textLength) {
-            return "";
-        }
+    private @Nullable String parsePlainValue(int endA, int endB) {
         StringBuilder builder = new StringBuilder();
-        globalIndex = from;
-        for (int lastIndex = globalIndex; globalIndex < textLength; globalIndex++) {
-            char ch = textArr[globalIndex];
-            if (until.test(ch)) {
-                if (isUnescapedAt(textArr, globalIndex)) {
-                    return builder.append(textArr, lastIndex, globalIndex - lastIndex).toString();
-                }
-            } else if (isSpecial(ch) && isUnescapedAt(textArr, globalIndex)) {
-                int initIndex = globalIndex;
-                PlaceholderData data = parsePlaceholder(context);
-                if (data != null) {
-                    builder.append(textArr, lastIndex, initIndex - lastIndex);
-                    builder.append(data.placeholder.retrievePlain(data.params, context));
-                    lastIndex = globalIndex + 1;
+        int plainStart = cursor;
+        while (cursor < textLength) {
+            int start = cursor;
+            char ch = textArr[start];
+            if ((ch == endA || ch == endB) && isUnescapedAt(textArr, start)) {
+                return builder.append(unescape(textArr, plainStart, start)).toString();
+            }
+            if (
+                    isFormatChar(ch) && start + 1 < textLength && textArr[start + 1] == '{' &&
+                    isUnescapedAt(textArr, start)
+            ) {
+                cursor = start + 1;
+                var placeholder = parsePlaceholder();
+                if (placeholder != null) {
+                    builder.append(unescape(textArr, plainStart, start))
+                            .append(placeholder.placeholder().retrievePlain(placeholder.params(), context));
+                    plainStart = cursor;
+                    continue;
                 }
             }
+            cursor = start + 1;
         }
-        return "";
+        return null;
     }
 
-    private static final CharPredicate PH_CHECKPOINT = CharPredicate.anyOf(":}");
-    private @Nullable PlaceholderData parsePlaceholder(PlaceholderFinder placeholders) {
-        int initIndex = globalIndex;
-        if (!iterateUntil(PH_CHECKPOINT)) {
-            globalIndex = initIndex;
-            return null;
+    /**
+     * Parses {@code {label:params}} starting at the opening brace.
+     * @return parsed placeholder, or {@code null} if it fails to parse
+     */
+    private @Nullable PlaceholderData parsePlaceholder() {
+        int labelStart = ++cursor;
+        if (!seek(PLACEHOLDER_LABEL_END)) return null;
+        Placeholder placeholder = context.findPlaceholder(unescape(textArr, labelStart, cursor));
+        if (placeholder == null) return null;
+        String params = "";
+        if (textArr[cursor] == ':') {
+            int paramsStart = ++cursor;
+            if (!seek(PLACEHOLDER_END)) return null;
+            params = unescape(textArr, paramsStart, cursor);
         }
-        Placeholder placeholder = placeholders.findPlaceholder(unescape(textArr, initIndex + 2, globalIndex));
-        if (placeholder == null) {
-            globalIndex = initIndex;
-            return null;
-        }
-        String params;
-        if (textArr[globalIndex] == '}') {
-            params = "";
-        } else {
-            int paramsIndex = (++globalIndex);
-            if (!iterateUntil('}')) {
-                globalIndex = initIndex;
-                return null;
-            }
-            params = unescape(textArr, paramsIndex, globalIndex);
-        }
+        cursor++;
         return new PlaceholderData(placeholder, params);
     }
 
     private record PlaceholderData(@NotNull Placeholder placeholder, @NotNull String params) { }
 
     /**
-     * Advances globalIndex until specified unescaped character is found.
-     * @param until target character to find
-     * @return true if character found, false otherwise
-     */
-    private boolean iterateUntil(char until) {
-        for (
-                int index = indexOf(textArr, until, globalIndex);
-                index >= 0;
-                index = indexOf(textArr, until, index + 1)
-        ) {
-            if (isUnescapedAt(textArr, index)) {
-                globalIndex = index;
-                return true;
-            }
-        }
-        globalIndex = textLength;
-        return false;
-    }
-
-    /**
-     * Advances globalIndex until any of the specified characters is found.
+     * Advances the cursor until any of the specified unescaped characters is found.
      * @param until set of target characters
      * @return true if any character found, false otherwise
      */
-    private boolean iterateUntil(@NotNull CharPredicate until) {
-        for (; globalIndex < textLength; globalIndex++) {
-            if (until.test(textArr[globalIndex]) && isUnescapedAt(textArr, globalIndex)) return true;
+    private boolean seek(@NotNull CharPredicate until) {
+        for (; cursor < textLength; cursor++) {
+            if (until.test(textArr[cursor]) && isUnescapedAt(textArr, cursor)) return true;
         }
         return false;
     }
 
-    /**
-     * Checks if a character is considered special (& or §).
-     * @param ch character to check
-     * @return true if character is part of syntax formatting
-     */
-    private static boolean isSpecial(char ch) {
+    private static boolean isFormatChar(char ch) {
         return ch == '&' || ch == '§';
     }
 }
